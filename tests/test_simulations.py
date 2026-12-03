@@ -272,3 +272,304 @@ class TestCatalog:
         )
         catalog = SimulationCatalog.from_files([first, second_file], self.PERIODS)
         assert len(catalog.simulations()) == 2
+
+
+class TestCatalogNewMethods:
+    PERIODS: ClassVar[dict[PeriodKind, tuple[int, int]]] = {
+        PeriodKind.HISTORICAL: (1980, 2005),
+        PeriodKind.EVALUATION: (2006, 2019),
+        PeriodKind.PROJECTION: (2071, 2100),
+    }
+
+    def _write_file(
+        self, tmp_path: Path, name: str, simulation: Simulation, period: tuple[int, int]
+    ) -> Path:
+        path = tmp_path / name
+        ds = xr.Dataset({"tas": (("time",), np.ones(12))})
+        ds.attrs.update(
+            SimulationFile(simulation=simulation, period=period, path=path).to_attrs()
+        )
+        ds.to_netcdf(path, engine="scipy")
+        return path
+
+    def _cmip6_sim(self, experiment: str = "historical") -> Simulation:
+        return Simulation(
+            product=DataProduct.CMIP6,
+            aoi_n="Vanuatu",
+            institute="IPSL",
+            source="IPSL-CM6A-LR",
+            ensemble="r1i1p1f1",
+            experiment=experiment,
+        )
+
+    def _cordex_sim(self, experiment: str = "historical") -> Simulation:
+        return Simulation(
+            product=DataProduct.CORDEX,
+            aoi_n="Vanuatu",
+            domain="EUR-11",
+            driving_model="IPSL-CM6A-LR",
+            rcm_name="ALADIN63",
+            ensemble="r1i1p1",
+            rcm_version="v1",
+            experiment=experiment,
+        )
+
+    def test_to_dataframe_columns(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        projection = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_ssp245_r1i1p1f1_"
+            "monthly-mean_2071-01-01_2100-12-31.nc",
+            self._cmip6_sim(experiment="ssp245"),
+            (2071, 2100),
+        )
+        cordex_hist = self._write_file(
+            tmp_path,
+            "Vanuatu_cordex_EUR-11_IPSL-CM6A-LR_ALADIN63_r1i1p1_v1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cordex_sim(),
+            (1980, 2005),
+        )
+        catalog = SimulationCatalog.from_files(
+            [historical, projection, cordex_hist], self.PERIODS
+        )
+
+        cdf = catalog.to_dataframe()
+        assert len(cdf) == 3
+        # Check CMIP6 columns
+        cmip6_rows = cdf[cdf["product"] == "cmip6"]
+        assert len(cmip6_rows) == 2
+        assert "institute" in cmip6_rows.columns
+        assert "source" in cmip6_rows.columns
+        assert "ensemble" in cmip6_rows.columns
+        assert "experiment" in cmip6_rows.columns
+        # Check CORDEX columns
+        cordex_rows = cdf[cdf["product"] == "cordex"]
+        assert len(cordex_rows) == 1
+        assert "domain" in cordex_rows.columns
+        assert "driving_model" in cordex_rows.columns
+        assert "rcm_name" in cordex_rows.columns
+        assert "rcm_version" in cordex_rows.columns
+        # Common columns
+        for col in [
+            "product",
+            "aoi_n",
+            "aggregation",
+            "period_start",
+            "period_end",
+            "period_kind",
+            "filepath",
+        ]:
+            assert col in cdf.columns
+        # Check period_kind values
+        assert set(cmip6_rows["period_kind"]) == {"historical", "projection"}
+        assert cordex_rows["period_kind"].to_numpy()[0] == "historical"
+
+    def test_to_csv_and_from_csv_roundtrip(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        projection = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_ssp245_r1i1p1f1_"
+            "monthly-mean_2071-01-01_2100-12-31.nc",
+            self._cmip6_sim(experiment="ssp245"),
+            (2071, 2100),
+        )
+        cordex_hist = self._write_file(
+            tmp_path,
+            "Vanuatu_cordex_EUR-11_IPSL-CM6A-LR_ALADIN63_r1i1p1_v1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cordex_sim(),
+            (1980, 2005),
+        )
+        catalog = SimulationCatalog.from_files(
+            [historical, projection, cordex_hist], self.PERIODS
+        )
+
+        # Save to CSV
+        base_path = tmp_path / "catalog"
+        cordex_csv, cmip6_csv = catalog.to_csv(base_path)
+
+        assert cordex_csv.exists()
+        assert cmip6_csv.exists()
+
+        # Load from CSV
+        catalog2 = SimulationCatalog.from_csv(cordex_csv, cmip6_csv, self.PERIODS)
+
+        # Verify roundtrip
+        assert len(catalog2.files) == 3
+        sims2 = catalog2.simulations()
+        assert len(sims2) == 2  # 1 CMIP6 + 1 CORDEX
+
+        # Check CMIP6 simulation
+        cmip6_sims = [s for s in sims2 if s.product == DataProduct.CMIP6]
+        assert len(cmip6_sims) == 1
+        cmip6_sim = cmip6_sims[0]
+        assert cmip6_sim.institute == "IPSL"
+        assert cmip6_sim.source == "IPSL-CM6A-LR"
+        assert cmip6_sim.ensemble == "r1i1p1f1"
+
+        # Check CORDEX simulation
+        cordex_sims = [s for s in sims2 if s.product == DataProduct.CORDEX]
+        assert len(cordex_sims) == 1
+        cordex_sim = cordex_sims[0]
+        assert cordex_sim.domain == "EUR-11"
+        assert cordex_sim.driving_model == "IPSL-CM6A-LR"
+        assert cordex_sim.rcm_name == "ALADIN63"
+
+    def test_to_csv_from_csv_single_product(self, tmp_path):
+        """Test CSV roundtrip with only one product."""
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        catalog = SimulationCatalog.from_files([historical], self.PERIODS)
+
+        base_path = tmp_path / "catalog"
+        cordex_csv, cmip6_csv = catalog.to_csv(base_path)
+
+        # Only CMIP6 file should exist
+        assert not cordex_csv.exists()
+        assert cmip6_csv.exists()
+
+        # Load with only CMIP6
+        catalog2 = SimulationCatalog.from_csv(None, cmip6_csv, self.PERIODS)
+        assert len(catalog2.files) == 1
+        assert catalog2.files[0].simulation.product == DataProduct.CMIP6
+
+    def test_add_files(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        catalog = SimulationCatalog.from_files([historical], self.PERIODS)
+        assert len(catalog.files) == 1
+
+        projection = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_ssp245_r1i1p1f1_"
+            "monthly-mean_2071-01-01_2100-12-31.nc",
+            self._cmip6_sim(experiment="ssp245"),
+            (2071, 2100),
+        )
+        catalog.add_files([SimulationFile.from_file(projection)])
+        assert len(catalog.files) == 2
+        assert len(catalog.simulations()) == 1  # same simulation, different period
+
+    def test_remove_simulation(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        projection = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_ssp245_r1i1p1f1_"
+            "monthly-mean_2071-01-01_2100-12-31.nc",
+            self._cmip6_sim(experiment="ssp245"),
+            (2071, 2100),
+        )
+        catalog = SimulationCatalog.from_files([historical, projection], self.PERIODS)
+        assert len(catalog.files) == 2
+        assert len(catalog.simulations()) == 1
+
+        sim = catalog.simulations()[0]
+        catalog.remove_simulation(sim)
+        assert len(catalog.files) == 0
+        assert len(catalog.simulations()) == 0
+
+    def test_remove_files(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        projection = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_ssp245_r1i1p1f1_"
+            "monthly-mean_2071-01-01_2100-12-31.nc",
+            self._cmip6_sim(experiment="ssp245"),
+            (2071, 2100),
+        )
+        catalog = SimulationCatalog.from_files([historical, projection], self.PERIODS)
+        assert len(catalog.files) == 2
+
+        catalog.remove_files([catalog.files[0]])
+        assert len(catalog.files) == 1
+        assert catalog.files[0].period == (2071, 2100)
+
+    def test_filter_inplace(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        cordex_hist = self._write_file(
+            tmp_path,
+            "Vanuatu_cordex_EUR-11_IPSL-CM6A-LR_ALADIN63_r1i1p1_v1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cordex_sim(),
+            (1980, 2005),
+        )
+        catalog = SimulationCatalog.from_files([historical, cordex_hist], self.PERIODS)
+        assert len(catalog.files) == 2
+        assert len(catalog.simulations()) == 2
+
+        # Keep only CMIP6
+        catalog.filter_inplace(lambda f: f.simulation.product == DataProduct.CMIP6)
+        assert len(catalog.files) == 1
+        assert catalog.files[0].simulation.product == DataProduct.CMIP6
+
+        # Keep only historical period
+        catalog2 = SimulationCatalog.from_files([historical, cordex_hist], self.PERIODS)
+        catalog2.filter_inplace(
+            lambda f: f.period == catalog2._periods[PeriodKind.HISTORICAL]
+        )
+        assert len(catalog2.files) == 2
+        assert all(f.period == (1980, 2005) for f in catalog2.files)
+
+    def test_infer_period_kind(self, tmp_path):
+        historical = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_historical_r1i1p1f1_"
+            "monthly-mean_1980-01-01_2005-12-31.nc",
+            self._cmip6_sim(),
+            (1980, 2005),
+        )
+        projection = self._write_file(
+            tmp_path,
+            "Vanuatu_cmip6_IPSL_IPSL-CM6A-LR_ssp245_r1i1p1f1_"
+            "monthly-mean_2071-01-01_2100-12-31.nc",
+            self._cmip6_sim(experiment="ssp245"),
+            (2071, 2100),
+        )
+        catalog = SimulationCatalog.from_files([historical, projection], self.PERIODS)
+
+        assert catalog._infer_period_kind((1980, 2005)) == PeriodKind.HISTORICAL
+        assert catalog._infer_period_kind((2071, 2100)) == PeriodKind.PROJECTION
+        assert (
+            catalog._infer_period_kind((1999, 2000)) is None
+        )  # not in catalog periods

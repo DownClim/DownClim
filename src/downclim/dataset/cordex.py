@@ -301,6 +301,37 @@ class CORDEXContext(BaseModel):
             cordex_simulations.to_csv(save_simulations, index=False)
         return cordex_simulations
 
+    def to_simulations(
+        self,
+        df: pd.DataFrame,
+        aoi_n: str,
+        aggregation: Aggregation = Aggregation.MONTHLY_MEAN,  # type: ignore[assignment]
+    ) -> list[Simulation]:
+        """Convert search result DataFrame to list of Simulation objects.
+
+        Args:
+            df: DataFrame from list_available_simulations().
+            aoi_n: Area of interest name.
+            aggregation: Aggregation method used.
+
+        Returns:
+            List of Simulation objects for CORDEX.
+        """
+        return [
+            Simulation(
+                product=DataProduct.CORDEX,
+                aoi_n=aoi_n,
+                aggregation=aggregation,
+                domain=row.get("domain"),
+                driving_model=row.get("driving_model"),
+                rcm_name=row.get("rcm_name"),
+                ensemble=row.get("ensemble"),
+                rcm_version=row.get("rcm_version"),
+                experiment=row.get("experiment"),
+            )
+            for _, row in df.iterrows()
+        ]
+
 
 def inspect_cordex(
     context: CORDEXContext,

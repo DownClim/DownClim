@@ -13,12 +13,13 @@ with downclim-style filename parsing as a fallback.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime as dt
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import xarray as xr
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -347,3 +348,175 @@ class SimulationCatalog:
             for file in self._files
             if file.simulation.matching_key() == key and file.period == wanted
         ]
+
+    def _infer_period_kind(self, period: tuple[int, int]) -> PeriodKind | None:
+        """Match a period tuple to a PeriodKind using catalog's period definitions."""
+        for kind, p in self._periods.items():
+            if p == period:
+                return kind
+        return None
+
+    def to_dataframe(self) -> pd.DataFrame:
+        """Export catalog to DataFrame with one row per SimulationFile.
+
+        Columns: product, aoi_n, [identity fields...], aggregation,
+                 period_start, period_end, period_kind, filepath
+        """
+        rows = []
+        for f in self._files:
+            sim = f.simulation
+            period_kind = self._infer_period_kind(f.period)
+            row = {
+                "product": sim.product.product_name,
+                "aoi_n": sim.aoi_n,
+                "aggregation": sim.aggregation.value,
+                "period_start": f.period[0],
+                "period_end": f.period[1],
+                "period_kind": period_kind.value if period_kind else "unknown",
+                "filepath": str(f.path),
+            }
+            # Add identity fields based on product
+            if sim.product == DataProduct.CMIP6:
+                row.update(
+                    {
+                        "institute": sim.institute,
+                        "source": sim.source,
+                        "ensemble": sim.ensemble,
+                        "experiment": sim.experiment,
+                    }
+                )
+            else:  # CORDEX
+                row.update(
+                    {
+                        "domain": sim.domain,
+                        "driving_model": sim.driving_model,
+                        "rcm_name": sim.rcm_name,
+                        "ensemble": sim.ensemble,
+                        "rcm_version": sim.rcm_version,
+                        "experiment": sim.experiment,
+                    }
+                )
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    def to_csv(self, base_path: str | Path) -> tuple[Path, Path]:
+        """Export catalog to two CSV files: one for CORDEX, one for CMIP6.
+
+        Args:
+            base_path: Base path for output files. Creates <base>_cordex.csv
+                and <base>_cmip6.csv.
+
+        Returns:
+            Tuple of (cordex_csv_path, cmip6_csv_path).
+        """
+        base = Path(base_path)
+        cordex_path = base.with_stem(f"{base.stem}_cordex")
+        cmip6_path = base.with_stem(f"{base.stem}_cmip6")
+
+        sdf = self.to_dataframe()
+        sdf[sdf["product"] == "cordex"].to_csv(cordex_path, index=False)
+        sdf[sdf["product"] == "cmip6"].to_csv(cmip6_path, index=False)
+        return cordex_path, cmip6_path
+
+    @classmethod
+    def from_csv(
+        cls,
+        cordex_path: str | Path | None,
+        cmip6_path: str | Path | None,
+        periods: Mapping[PeriodKind, tuple[int, int]],
+    ) -> SimulationCatalog:
+        """Load catalog from two CSV files (CORDEX + CMIP6).
+
+        Args:
+            cordex_path: Path to CORDEX CSV file, or None to skip.
+            cmip6_path: Path to CMIP6 CSV file, or None to skip.
+            periods: Period definitions for historical/evaluation/projection.
+
+        Returns:
+            SimulationCatalog with reconstructed SimulationFile objects.
+        """
+        files = []
+        for path, product_name in [(cordex_path, "cordex"), (cmip6_path, "cmip6")]:
+            if path is None:
+                continue
+            cdf = pd.read_csv(path)
+            for _, row in cdf.iterrows():
+                product = _data_product_from_name(product_name)
+                period = (int(row["period_start"]), int(row["period_end"]))
+
+                # Build Simulation with all fields in constructor (frozen model)
+                if product == DataProduct.CMIP6:
+                    sim = Simulation(
+                        product=product,
+                        aoi_n=row["aoi_n"],
+                        aggregation=Aggregation(row["aggregation"]),
+                        institute=row.get("institute"),
+                        source=row.get("source"),
+                        ensemble=row.get("ensemble"),
+                        experiment=row.get("experiment"),
+                    )
+                else:  # CORDEX
+                    sim = Simulation(
+                        product=product,
+                        aoi_n=row["aoi_n"],
+                        aggregation=Aggregation(row["aggregation"]),
+                        domain=row.get("domain"),
+                        driving_model=row.get("driving_model"),
+                        rcm_name=row.get("rcm_name"),
+                        ensemble=row.get("ensemble"),
+                        rcm_version=row.get("rcm_version"),
+                        experiment=row.get("experiment"),
+                    )
+
+                files.append(
+                    SimulationFile(
+                        simulation=sim,
+                        period=period,
+                        path=Path(row["filepath"]),
+                    )
+                )
+        return cls(files, periods)
+
+    # Mutating methods (in-place)
+    def add_files(self, files: Iterable[SimulationFile]) -> None:
+        """Add files to this catalog in-place."""
+        self._files.extend(files)
+
+    def remove_simulation(self, simulation: Simulation) -> None:
+        """Remove all files for a simulation in-place."""
+        key = simulation.matching_key()
+        self._files = [f for f in self._files if f.simulation.matching_key() != key]
+
+    def remove_files(self, files: Iterable[SimulationFile]) -> None:
+        """Remove specific files in-place."""
+        to_remove = set(files)
+        self._files = [f for f in self._files if f not in to_remove]
+
+    def filter_inplace(self, predicate: Callable[[SimulationFile], bool]) -> None:
+        """Keep only files matching predicate (in-place)."""
+        self._files = [f for f in self._files if predicate(f)]
+
+
+def discover_simulations(
+    input_dir: str | Path,
+    aoi_n: str,
+    periods: Mapping[PeriodKind, tuple[int, int]],
+    products: Iterable[DataProduct] = (DataProduct.CMIP6, DataProduct.CORDEX),
+) -> SimulationCatalog:
+    """Discover local simulation files for an AOI and build a catalog.
+
+    Args:
+        input_dir: Root directory containing product subdirectories.
+        aoi_n: Area of interest name (prefix in filenames).
+        periods: REQUIRED - Period definitions for historical/evaluation/projection.
+        products: Data products to search for.
+
+    Returns:
+        SimulationCatalog with all matching files.
+    """
+    paths: list[Path] = []
+    for product in products:
+        product_dir = Path(input_dir) / product.product_name
+        if product_dir.exists():
+            paths.extend(product_dir.glob(f"{aoi_n}_{product.product_name}*.nc"))
+    return SimulationCatalog.from_files(paths, periods)

@@ -20,6 +20,7 @@ from .simulations import (
     Simulation,
     SimulationCatalog,
     SimulationFile,
+    discover_simulations,
 )
 from .tmf import compute_tmf, get_tmf
 from .utils import (
@@ -55,6 +56,7 @@ __all__ = [
     "connect_to_ee",
     "connect_to_esgf",
     "connect_to_gcfs",
+    "discover_simulations",
     "get_chelsa2",
     "get_chirps",
     "get_cmip6",

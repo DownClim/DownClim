@@ -272,6 +272,35 @@ class CMIP6Context(BaseModel):
             cmip6_simulations.to_csv(save_simulations, index=False)
         return cmip6_simulations
 
+    def to_simulations(
+        self,
+        df: pd.DataFrame,
+        aoi_n: str,
+        aggregation: Aggregation = Aggregation.MONTHLY_MEAN,  # type: ignore[assignment]
+    ) -> list[Simulation]:
+        """Convert search result DataFrame to list of Simulation objects.
+
+        Args:
+            df: DataFrame from list_available_simulations().
+            aoi_n: Area of interest name.
+            aggregation: Aggregation method used.
+
+        Returns:
+            List of Simulation objects for CMIP6.
+        """
+        return [
+            Simulation(
+                product=DataProduct.CMIP6,
+                aoi_n=aoi_n,
+                aggregation=aggregation,
+                institute=row.get("institute"),
+                source=row.get("source"),
+                ensemble=row.get("ensemble"),
+                experiment=row.get("experiment"),
+            )
+            for _, row in df.iterrows()
+        ]
+
 
 def _get_filename_from_cmip6_context(
     output_dir: str,
