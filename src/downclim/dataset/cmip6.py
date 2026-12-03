@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
+import sys
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import geopandas as gpd
 import pandas as pd
@@ -27,6 +29,21 @@ from .utils import (
 
 logger = get_logger(__name__)
 
+_MEMBER_PATTERN = re.compile(r"r(\d+)i(\d+)p(\d+)f(\d+)")
+
+
+def _member_sort_key(member: str) -> tuple[int, ...]:
+    """Sort key for CMIP6 ensemble members (variant labels).
+
+    Members are ordered numerically by realization, initialization, physics
+    and forcing indices (r, i, p, f), so that e.g. "r2i1p1f1" < "r10i1p1f1".
+    Members that do not match the `rXiXpXfX` pattern are sorted last.
+    """
+    match = _MEMBER_PATTERN.search(member)
+    if match is None:
+        return (sys.maxsize,) * 4
+    return tuple(int(g) for g in match.groups())
+
 
 class CMIP6Context(BaseModel):
     """Context about the query on the CMIP6 dataset.
@@ -41,6 +58,15 @@ class CMIP6Context(BaseModel):
     - table_id: str, e.g "Amon", "day"
     - variable_id: str, e.g "tas", "pr"
     - grid_label: str, e.g "gn", "gr"
+
+    Ensemble member selection:
+
+    - ensemble: list of members to consider. If None (default), all members are considered.
+    - member_selection: "first" (default) keeps a single member per model: among the members
+      providing all requested variables for all experiments, the one with the lowest numeric
+      (r, i, p, f) indices, i.e. "r1i1p1f1" when available. "all" keeps all complete members.
+    - member_override: dict {source: member} forcing the member to use for some models
+      (only with member_selection="first").
     """
 
     project: list[str] | None = Field(
@@ -64,9 +90,21 @@ class CMIP6Context(BaseModel):
         description="Name of the experiment type of the simulation",
     )
     ensemble: list[str] | None = Field(
-        default=["r1i1p1f1"],
+        default=None,
         examples=["r1i1p1f1", ["r1i1p1f1", "r2i1p1f1"]],
-        description="Ensemble member",
+        description="Ensemble members to consider. If None, all members are considered.",
+    )
+    member_selection: Literal["first", "all"] = Field(
+        default="first",
+        description=(
+            "'first': keep one member per model, the complete member with the lowest "
+            "(r, i, p, f) indices. 'all': keep all complete members."
+        ),
+    )
+    member_override: dict[str, str] | None = Field(
+        default=None,
+        examples=[{"UKESM1-0-LL": "r2i1p1f2"}],
+        description="Member to use for given models, overriding the automatic choice.",
     )
     frequency: Frequency = Field(
         default=Frequency.MONTHLY,
@@ -107,7 +145,9 @@ class CMIP6Context(BaseModel):
         mode="before",
     )
     @classmethod
-    def validate_list(cls, v: Any) -> list[Any]:
+    def validate_list(cls, v: Any) -> list[Any] | None:
+        if v is None:
+            return None
         if isinstance(v, str):
             return [v]
         if isinstance(v, tuple | set):
@@ -195,6 +235,8 @@ class CMIP6Context(BaseModel):
 
         search_string_parts = []
         for k, v in dict(self).items():
+            if k not in cmip6_name_mapping:
+                continue
             if v is not None:
                 if isinstance(v, str):
                     search_string_parts.append(f"{cmip6_name_mapping[k]} == '{v}'")
@@ -211,6 +253,46 @@ class CMIP6Context(BaseModel):
         return cmip6_catalog.query(search_string).rename(
             columns=inverse_cmip6_name_mapping
         )
+
+    def _select_one_member_per_source(
+        self, cmip6_simulations: pd.DataFrame
+    ) -> pd.DataFrame:
+        """Keep a single (ensemble member, grid) per model.
+
+        The member given in `member_override` is used if it is available. Otherwise
+        the member with the lowest numeric (r, i, p, f) indices is chosen,
+        preferring the native grid ("gn") in case of ties.
+        """
+        override = self.member_override or {}
+        selected = []
+        for source, df in cmip6_simulations.groupby("source"):
+            candidates = df[["ensemble", "grid_label"]].drop_duplicates()
+            forced = override.get(str(source))
+            if forced is not None:
+                forced_candidates = candidates[candidates["ensemble"] == forced]
+                if forced_candidates.empty:
+                    logger.warning(
+                        "Member %s forced for %s is not available with all variables "
+                        "and experiments. Selecting the member automatically.",
+                        forced,
+                        source,
+                    )
+                else:
+                    candidates = forced_candidates
+            ensemble, grid_label = min(
+                candidates.itertuples(index=False, name=None),
+                key=lambda c: (_member_sort_key(c[0]), c[1] != "gn"),
+            )
+            logger.info(
+                "CMIP6 model %s: using member %s (grid %s).",
+                source,
+                ensemble,
+                grid_label,
+            )
+            selected.append(
+                df[(df["ensemble"] == ensemble) & (df["grid_label"] == grid_label)]
+            )
+        return pd.concat(selected)
 
     def list_available_simulations(
         self,
@@ -239,18 +321,26 @@ class CMIP6Context(BaseModel):
         cmip6_simulations = cmip6_simulations.assign(domain="GLOBAL")
         cmip6_simulations = cmip6_simulations.assign(product="output")
 
-        # filter simulations that don't have all variables requested
+        # keep only the latest version of each dataset
+        cmip6_simulations = cmip6_simulations.sort_values("version").drop_duplicates(
+            subset=["source", "experiment", "ensemble", "table", "variable", "grid_label"],
+            keep="last",
+        )
+        # filter simulations that don't have all variables requested (on a single grid)
         cmip6_simulations = cmip6_simulations.groupby(
-            ["source", "experiment", "ensemble"]
+            ["source", "experiment", "ensemble", "grid_label"]
         ).filter(lambda x: set(context["variable"]) == (set(x["variable"])))
         # filter simulations that don't have both historical & projection
-        cmip6_simulations = cmip6_simulations.groupby(["source", "ensemble"]).filter(
-            lambda x: set(context["experiment"]).issubset(set(x["experiment"]))
-        )
+        cmip6_simulations = cmip6_simulations.groupby(
+            ["source", "ensemble", "grid_label"]
+        ).filter(lambda x: set(context["experiment"]).issubset(set(x["experiment"])))
         if cmip6_simulations.empty:
             msg = "No CMIP6 simulations found for the given context."
             logger.warning(msg)
             return cmip6_simulations
+
+        if self.member_selection == "first":
+            cmip6_simulations = self._select_one_member_per_source(cmip6_simulations)
 
         cmip6_simulations = (
             cmip6_simulations.groupby(
