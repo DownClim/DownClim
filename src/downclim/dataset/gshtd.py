@@ -21,6 +21,7 @@ from .utils import (
     climatology_filename,
     get_monthly_climatology,
     get_monthly_mean,
+    open_ee_collection,
     prep_dataset,
     save_grid_file,
     split_period,
@@ -53,7 +54,6 @@ def _get_gshtd_single(
     ic = ee.ImageCollection(DataProduct.GSHTD.url + collection[variable]).filterDate(
         dmin, dmax
     )
-    geom = ee.Geometry.Rectangle(*aoi_bounds.to_numpy()[0])
     if ic.size().getInfo() == 0:
         msg = f"""
                 No data found for the period {dmin} - {dmax} and variable {variable}.
@@ -61,14 +61,7 @@ def _get_gshtd_single(
                 """
         raise ValueError(msg)
 
-    ds = xr.open_dataset(
-        ic, engine="ee", projection=ic.first().select(0).projection(), geometry=geom
-    )
-
-    ds = ds.transpose("time", "lat", "lon")
-    ds = ds.rio.set_spatial_dims(x_dim="lon", y_dim="lat")
-    ds = ds.rio.write_crs("epsg:4362")
-    ds = ds.rename({"b1": variable})
+    ds = open_ee_collection(ic, aoi_bounds).rename({"b1": variable})
     ds = prep_dataset(ds, DataProduct.GSHTD)
     ds[variable].attrs = asdict(VariableAttributes[variable])
 

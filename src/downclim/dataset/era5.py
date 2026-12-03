@@ -19,6 +19,7 @@ from .utils import (
     climatology_filename,
     get_monthly_climatology,
     get_monthly_mean,
+    open_ee_collection,
     prep_dataset,
     save_grid_file,
     split_period,
@@ -71,7 +72,6 @@ def _get_era5_area_period(
     dmin, dmax = split_period(period)
 
     ic = ee.ImageCollection(data_product.url).filterDate(dmin, dmax)  # type: ignore[attr-defined]
-    geom = ee.Geometry.Rectangle(*aoi_bounds.to_numpy()[0])  # type: ignore[attr-defined]
     if ic.size().getInfo() == 0:
         msg = f"""
                 No data found for the period {dmin} - {dmax}.
@@ -80,9 +80,7 @@ def _get_era5_area_period(
         logger.error(msg)
         raise ValueError(msg)
 
-    ds = xr.open_mfdataset(
-        [ic], engine="ee", projection=ic.first().select(0).projection(), geometry=geom
-    )
+    ds = open_ee_collection(ic, aoi_bounds)
 
     execute_variables = []
     for var in variable:
@@ -97,11 +95,7 @@ def _get_era5_area_period(
                 data_product.product_name,
             )
 
-    ds = (
-        ds.transpose("time", "lat", "lon")[execute_variables]
-        .rio.set_spatial_dims(x_dim="lon", y_dim="lat")
-        .rio.write_crs("epsg:4362")
-    )
+    ds = ds[execute_variables]
     ds = prep_dataset(ds, data_product)
 
     if time_frequency == Frequency.MONTHLY:

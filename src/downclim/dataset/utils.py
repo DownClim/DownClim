@@ -9,10 +9,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+import ee
 import numpy as np
+import pandas as pd
+import rioxarray  # noqa: F401  (registers the .rio accessor)
 import xarray as xr
 import xesmf as xe
 from aenum import MultiValueEnum
+from shapely.geometry import box
+from xee import helpers as xee_helpers
 
 from ..logging_config import get_logger
 
@@ -328,6 +333,48 @@ def get_lon_lat_names(
     msg = "Could not find lon/lat names in dataset."
     logger.warning(msg)
     return LonLatNames("lon", "lat")
+
+
+def open_ee_collection(
+    ic: ee.ImageCollection, aoi_bounds: pd.DataFrame
+) -> xr.Dataset:
+    """Open an Earth Engine ImageCollection with xee on its native grid,
+    cropped to the area of interest bounding box.
+
+    Parameters
+    ----------
+    ic: ee.ImageCollection
+        Earth Engine image collection to open.
+    aoi_bounds: pd.DataFrame
+        Area of interest bounds (minx, miny, maxx, maxy) in EPSG:4326.
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset with dimensions (time, lat, lon) and CRS EPSG:4326.
+
+    Raises
+    ------
+    ValueError: If the native CRS of the collection is not EPSG:4326.
+    """
+    native_grid = xee_helpers.extract_grid_params(ic)
+    if native_grid["crs"] != "EPSG:4326":
+        msg = f"Unsupported native CRS {native_grid['crs']} (expected EPSG:4326)."
+        logger.error(msg)
+        raise ValueError(msg)
+    x_scale, _, _, _, y_scale, _ = native_grid["crs_transform"]
+    # fit_geometry snaps the grid origin to multiples of the native scale,
+    # so pixels stay aligned with the source grid.
+    grid = xee_helpers.fit_geometry(
+        box(*aoi_bounds.to_numpy()[0]),
+        geometry_crs="EPSG:4326",
+        grid_crs="EPSG:4326",
+        grid_scale=(x_scale, y_scale),
+    )
+    ds = xr.open_dataset(ic, engine="ee", **grid)  # type: ignore[arg-type]
+    ds = ds.rename({"x": "lon", "y": "lat"}).transpose("time", "lat", "lon")
+    ds = ds.rio.set_spatial_dims(x_dim="lon", y_dim="lat")
+    return ds.rio.write_crs("EPSG:4326")
 
 
 def prep_dataset(ds: xr.Dataset, data_product: DataProduct) -> xr.Dataset:

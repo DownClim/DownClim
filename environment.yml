@@ -5,7 +5,7 @@ channels:
   - conda-forge
   - nodefaults
 dependencies:
-  - python>=3.10
+  - python>=3.11
   - pip
   - earthengine-api
   - llvmlite

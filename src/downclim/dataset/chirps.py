@@ -20,6 +20,7 @@ from .utils import (
     climatology_filename,
     get_monthly_climatology,
     get_monthly_mean,
+    open_ee_collection,
     prep_dataset,
     save_grid_file,
     split_period,
@@ -67,7 +68,6 @@ def _get_chirps_area_period(
     dmin, dmax = split_period(period)
 
     ic = ee.ImageCollection(DataProduct.CHIRPS.url).filterDate(dmin, dmax)  # type: ignore[attr-defined]
-    geom = ee.Geometry.Rectangle(*aoi_bounds.to_numpy()[0])  # type: ignore[attr-defined]
     if ic.size().getInfo() == 0:
         msg = f"""
                 No data found for the period {dmin} - {dmax}.
@@ -76,14 +76,7 @@ def _get_chirps_area_period(
         logger.error(msg)
         raise ValueError(msg)
 
-    ds = xr.open_mfdataset(
-        [ic], engine="ee", projection=ic.first().select(0).projection(), geometry=geom
-    )
-
-    ds = ds.transpose("time", "lat", "lon")
-    ds = ds.rio.set_spatial_dims(x_dim="lon", y_dim="lat")
-    ds = ds.rio.write_crs("epsg:4362")
-    ds = ds.rename({"precipitation": "pr"})
+    ds = open_ee_collection(ic, aoi_bounds).rename({"precipitation": "pr"})
     ds = prep_dataset(ds, DataProduct.CHIRPS)
     ds.pr.attrs = asdict(VariableAttributes["pr"])
 
