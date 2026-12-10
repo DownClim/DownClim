@@ -32,6 +32,29 @@ from .utils import (
 logger = get_logger(__name__)
 
 
+def _prep_chelsa_dataset(ds: xr.Dataset, variable: str) -> xr.Dataset:
+    """
+    Prepare a CHELSA dataset before saving it.
+
+    Parameters
+    ----------
+    ds: xr.Dataset
+        Raw CHELSA dataset clipped on an area of interest.
+    variable: str
+        Variable to keep and prepare.
+
+    Returns
+    -------
+    xr.Dataset
+        Prepared CHELSA dataset with scaling, offsets and attributes applied.
+    """
+    ds = ds[["time", "x", "y", variable]]
+    ds = prep_dataset(ds, DataProduct.CHELSA)
+    ds = ds.rio.set_spatial_dims(x_dim="lon", y_dim="lat")
+    ds[variable].attrs = asdict(VariableAttributes[variable])
+    return ds
+
+
 def _get_chelsa2_one_file(
     aoi_name: list[str],
     aoi_bound: list[pd.DataFrame],
@@ -39,16 +62,22 @@ def _get_chelsa2_one_file(
     month: int,
     year: int,
     time_freq: Frequency,
-) -> dict[str, xr.Dataset]:
+    chunks: dict[str, int] | None = None,
+    tmp_directory: str,
+) -> dict[str, str]:
     """
     Internal function to get CHELSA data for a given year, a given month and given variables, over a list of areas of interest.
 
+    The data is saved as one netcdf file per area of interest and per month in the temporary directory,
+    following the pattern "<tmp_directory>/<product>_<aoi>_<variable>_<year>_<month>.nc".
+    If the file already exists, it is not downloaded again.
+
     Returns
     -------
-    dict:
+    dict[str, str]:
         Dictionary:
         - key: area of interest name
-        - value: xr.Dataset of CHELSA data for the given year, month and variable.
+        - value: path to the saved CHELSA netcdf file for the given year, month and variable.
 
     """
 
@@ -60,6 +89,20 @@ def _get_chelsa2_one_file(
         msg = "Only monthly time frequency is available for retrieving CHELSA data."
         raise ValueError(msg)
 
+    for aoi_n in aoi_name:
+        chelsa_files[aoi_n] = (
+            f"{tmp_directory}/{DataProduct.CHELSA.product_name}_{aoi_n}_{variable}_{year}_{month:02d}.nc"
+        )
+
+    if all(Path(file).is_file() for file in chelsa_files.values()):
+        logger.info(
+            "Monthly CHELSA data for month '%s', year '%s' and variable '%s' already downloaded. Not downloading.",
+            month,
+            year,
+            variable,
+        )
+        return chelsa_files
+
     try:
         with urlopen(url):
             pass
@@ -69,100 +112,28 @@ def _get_chelsa2_one_file(
         )
         raise URLError(msg) from e
 
-    ##ds = rio.open_rasterio(url).to_dataset("band").rename_vars({1: variable})
-    ##for aoi_n, aoi_b in zip(aoi_name, aoi_bound, strict=False):
-    ##    chelsa_files[aoi_n] = ds.rio.clip_box(*aoi_b.to_numpy()[0]).assign_coords(time=datetime.datetime(year,month,1))
-
     ds_rio = cast(xr.DataArray, rio.open_rasterio(url))
     try:
         for aoi_n, aoi_b in zip(aoi_name, aoi_bound, strict=False):
-            chelsa_files[aoi_n] = (
+            if Path(chelsa_files[aoi_n]).is_file():
+                continue
+            ds = (
                 ds_rio.to_dataset("band")
                 .rename_vars({1: variable})
                 .rio.clip_box(*aoi_b.to_numpy()[0])
-                .assign_coords(time=datetime.datetime(year, month, 1))
+                .assign_coords(time=[datetime.datetime(year, month, 1)])
                 .load()
             )
+            ds = _prep_chelsa_dataset(ds, variable)
+            logger.info("Saving file %s", chelsa_files[aoi_n])
+            if chunks:
+                ds.chunk(chunks).to_netcdf(chelsa_files[aoi_n])
+            else:
+                ds.to_netcdf(chelsa_files[aoi_n])
     finally:
         ds_rio.close()
 
     return chelsa_files
-
-
-def _get_chelsa2_year_var(
-    aoi_name: list[str],
-    aoi_bound: list[pd.DataFrame],
-    year: int,
-    variable: str,
-    time_freq: Frequency,
-    tmp_directory: str,
-    chunks: dict[str, int] | None = None,
-) -> dict[str, str]:
-    """
-    Get CHELSA data for one given year and one given variables.
-
-    Returns
-    -------
-    dict[str, str]:
-        Paths to the downloaded CHELSA files for the given year, variable and area of interest.
-
-    """
-
-    if all(
-        Path(
-            f"{tmp_directory}/{DataProduct.CHELSA.product_name}_{aoi_n}_{variable}_{year}.nc"
-        ).is_file()
-        for aoi_n in aoi_name
-    ):
-        logger.warning(
-            """CHELSA data for year '%s' and variable '%s' already downloaded. Not downloading,
-              but the behaviour of the function is not affected.
-              If this is not the desired behavior, please remove the file(s) from the temporary folder
-              %s and rerun the function.""",
-            year,
-            variable,
-            tmp_directory,
-        )
-        paths = {
-            aoi_n: f"{tmp_directory}/{DataProduct.CHELSA.product_name}_{aoi_n}_{variable}_{year}.nc"
-            for aoi_n in aoi_name
-        }
-
-    else:
-        logger.info(
-            'Getting year "%s" for variables "%s" and areas of interest : "%s"',
-            year,
-            variable,
-            aoi_name,
-        )
-        chelsa_datas = [
-            _get_chelsa2_one_file(aoi_name, aoi_bound, variable, month, year, time_freq)
-            for month in range(1, 13)
-        ]
-
-        paths = {}
-
-        for aoi_n in aoi_name:
-            logger.info("Concatenating data for area of interest : %s", aoi_n)
-            ds_chelsa = xr.concat(
-                [chelsa_data[aoi_n] for chelsa_data in chelsa_datas], dim="time"
-            )
-            for chelsa_data in chelsa_datas:
-                del chelsa_data[aoi_n]
-            ds_chelsa = ds_chelsa[["time", "x", "y", variable]]
-            ds_chelsa = prep_dataset(ds_chelsa, DataProduct.CHELSA)
-            ds_chelsa = ds_chelsa.rio.set_spatial_dims(x_dim="lon", y_dim="lat")
-
-            ds_chelsa[variable].attrs = asdict(VariableAttributes[variable])
-            output_file = f"{tmp_directory}/{DataProduct.CHELSA.product_name}_{aoi_n}_{variable}_{year}.nc"
-            paths[aoi_n] = output_file
-            logger.info("Saving file %s", output_file)
-            if chunks:
-                ds_chelsa.chunk(chunks).to_netcdf(output_file)
-            else:
-                ds_chelsa.to_netcdf(output_file)
-            del ds_chelsa
-    return paths
 
 
 def get_chelsa2(
@@ -209,7 +180,7 @@ def get_chelsa2(
         Default is "./results/tmp/chelsa2".
     keep_tmp_dir: bool
         Whether to keep the temporary directory or not. This includes the intermediate CHELSA files
-        downloaded for each area of interest, each variable and each year.
+        downloaded for each area of interest, each variable, each year and each month.
         Warning: this can represent a large amount of data.
 
     Returns
@@ -262,18 +233,28 @@ def get_chelsa2(
         paths = []
         with mp.Pool(nb_threads) as pool:
             for var in variable:
+                logger.info('Getting data for variable "%s"...', var)
                 paths.append(
                     pool.starmap_async(
-                        # pool.starmap(
-                        _get_chelsa2_year_var,
+                        _get_chelsa2_one_file,
                         [
-                            (aoi_name, aoi_bound, year, var, frequency, tmp_dir)
+                            (
+                                aoi_name,
+                                aoi_bound,
+                                var,
+                                month,
+                                year,
+                                frequency,
+                                tmp_dir,
+                            )
                             for year in years
+                            for month in range(1, 13)
                         ],
                     ).get()
                 )
         paths2 = {
-            aoi_n: [p[aoi_n] for path in paths for p in path] for aoi_n in aoi_name
+            aoi_n: [result[aoi_n] for path in paths for result in path]
+            for aoi_n in aoi_name
         }
         del paths
 

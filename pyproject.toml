@@ -54,7 +54,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest >=6", "pytest-cov >=3", "shapely", "scipy"]
-dev = ["pytest >=6", "pytest-cov >=3", "ipykernel"]
+dev = ["pytest >=6", "pytest-cov >=3", "ipykernel", "py-cordex"]
 docs = [
   "sphinx>=7.0",
   "myst_parser>=0.13",
