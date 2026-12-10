@@ -61,9 +61,9 @@ def _get_chelsa2_one_file(
     variable: str,
     month: int,
     year: int,
+    tmp_dir: str,
     time_freq: Frequency,
     chunks: dict[str, int] | None = None,
-    tmp_directory: str,
 ) -> dict[str, str]:
     """
     Internal function to get CHELSA data for a given year, a given month and given variables, over a list of areas of interest.
@@ -91,7 +91,7 @@ def _get_chelsa2_one_file(
 
     for aoi_n in aoi_name:
         chelsa_files[aoi_n] = (
-            f"{tmp_directory}/{DataProduct.CHELSA.product_name}_{aoi_n}_{variable}_{year}_{month:02d}.nc"
+            f"{tmp_dir}/{DataProduct.CHELSA.product_name}_{aoi_n}_{variable}_{year}_{month:02d}.nc"
         )
 
     if all(Path(file).is_file() for file in chelsa_files.values()):
