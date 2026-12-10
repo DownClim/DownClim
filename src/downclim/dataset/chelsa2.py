@@ -61,8 +61,8 @@ def _get_chelsa2_one_file(
     variable: str,
     month: int,
     year: int,
-    tmp_dir: str,
     time_freq: Frequency,
+    tmp_dir: str,
     chunks: dict[str, int] | None = None,
 ) -> dict[str, str]:
     """
